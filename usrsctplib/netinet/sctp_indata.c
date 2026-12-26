@@ -1713,7 +1713,7 @@ sctp_find_reasm_entry(struct sctp_stream_in *strm, uint32_t mid, int ordered, in
 }
 
 static int
-sctp_perform_pending_reset(struct sctp_tcb *stcb, struct sctp_association *asoc, int *abort_flag);
+sctp_perform_pending_resets(struct sctp_tcb *stcb, struct sctp_association *asoc, int *abort_flag);
 
 static int
 sctp_process_a_data_chunk(struct sctp_tcb *stcb, struct sctp_association *asoc,
@@ -2341,7 +2341,7 @@ finish_express_del:
 		(void)sctp_deliver_reasm_check(stcb, asoc, &asoc->strmin[sid], SCTP_READ_LOCK_NOT_HELD);
 		need_reasm_check = 0;
 	}
-	return (sctp_perform_pending_reset(stcb, asoc, abort_flag));
+	return (sctp_perform_pending_resets(stcb, asoc, abort_flag));
 }
 
 /*
@@ -2375,18 +2375,18 @@ sctp_release_pending_control(struct sctp_tcb *stcb, struct sctp_association *aso
 }
 
 /*
- * Perform the first deferred stream reset if all its TSNs have been received.
+ * Perform the deferred stream resets whose TSNs have all been received.
  * Returns 0 if the association was aborted, 1 otherwise.
  */
 static int
-sctp_perform_pending_reset(struct sctp_tcb *stcb, struct sctp_association *asoc, int *abort_flag)
+sctp_perform_pending_resets(struct sctp_tcb *stcb, struct sctp_association *asoc, int *abort_flag)
 {
 	struct sctp_stream_reset_list *liste;
 	struct sctp_queued_to_read *control, *ncontrol;
 
 	/* check the special flag for stream resets */
-	if (((liste = TAILQ_FIRST(&asoc->resetHead)) != NULL) &&
-	    SCTP_TSN_GE(asoc->cumulative_tsn, liste->tsn)) {
+	while (((liste = TAILQ_FIRST(&asoc->resetHead)) != NULL) &&
+	       SCTP_TSN_GE(asoc->cumulative_tsn, liste->tsn)) {
 		/*
 		 * we have finished working through the backlogged TSN's now
 		 * time to reset streams. 1: call reset function. 2: free
@@ -3004,14 +3004,9 @@ sctp_process_data(struct mbuf **mm, int iphlen, int *offset, int length,
 	}
 	/* the cumulative TSN may move past deferred stream resets here */
 	if (!TAILQ_EMPTY(&stcb->asoc.resetHead)) {
-		struct sctp_stream_reset_list *liste;
-
 		sctp_slide_mapping_arrays(stcb);
-		while (((liste = TAILQ_FIRST(&stcb->asoc.resetHead)) != NULL) &&
-		       SCTP_TSN_GE(stcb->asoc.cumulative_tsn, liste->tsn)) {
-			if (sctp_perform_pending_reset(stcb, &stcb->asoc, &abort_flag) == 0) {
-				return (2);
-			}
+		if (sctp_perform_pending_resets(stcb, &stcb->asoc, &abort_flag) == 0) {
+			return (2);
 		}
 	}
 	/* Start a sack timer or QUEUE a SACK for sending */
@@ -5883,14 +5878,5 @@ sctp_handle_forward_tsn(struct sctp_tcb *stcb,
 	 */
 	sctp_slide_mapping_arrays(stcb);
 	/* the cumulative TSN may have moved past deferred stream resets */
-	{
-		struct sctp_stream_reset_list *liste;
-
-		while (((liste = TAILQ_FIRST(&asoc->resetHead)) != NULL) &&
-		       SCTP_TSN_GE(asoc->cumulative_tsn, liste->tsn)) {
-			if (sctp_perform_pending_reset(stcb, asoc, abort_flag) == 0) {
-				return;
-			}
-		}
-	}
+	(void)sctp_perform_pending_resets(stcb, asoc, abort_flag);
 }
