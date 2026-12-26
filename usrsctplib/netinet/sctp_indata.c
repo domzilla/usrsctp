@@ -2345,6 +2345,36 @@ finish_express_del:
 }
 
 /*
+ * Release a message parked behind a deferred stream reset, as if it had just
+ * been received. Returns 0 if the association was aborted, 1 otherwise.
+ */
+static int
+sctp_release_pending_control(struct sctp_tcb *stcb, struct sctp_association *asoc,
+			     struct sctp_queued_to_read *control, int *abort_flag)
+{
+	struct sctp_stream_in *strm = &asoc->strmin[control->sinfo_stream];
+	int need_reasm_check = 0;
+
+	TAILQ_REMOVE(&asoc->pending_reply_queue, control, next);
+	if ((control->sinfo_flags >> 8) & SCTP_DATA_UNORDERED) {
+		sctp_mark_non_revokable(asoc, control->sinfo_tsn);
+		sctp_add_to_readq(stcb->sctp_ep, stcb,
+		                  control,
+		                  &stcb->sctp_socket->so_rcv, 1,
+		                  SCTP_READ_LOCK_NOT_HELD, SCTP_SO_NOT_LOCKED);
+		return (1);
+	}
+	sctp_queue_data_to_stream(stcb, asoc, control, abort_flag, &need_reasm_check);
+	if (*abort_flag) {
+		return (0);
+	}
+	if (need_reasm_check) {
+		(void)sctp_deliver_reasm_check(stcb, asoc, strm, SCTP_READ_LOCK_NOT_HELD);
+	}
+	return (1);
+}
+
+/*
  * Perform the first deferred stream reset if all its TSNs have been received.
  * Returns 0 if the association was aborted, 1 otherwise.
  */
@@ -2353,8 +2383,6 @@ sctp_perform_pending_reset(struct sctp_tcb *stcb, struct sctp_association *asoc,
 {
 	struct sctp_stream_reset_list *liste;
 	struct sctp_queued_to_read *control, *ncontrol;
-	struct sctp_stream_in *strm;
-	int need_reasm_check = 0;
 
 	/* check the special flag for stream resets */
 	if (((liste = TAILQ_FIRST(&asoc->resetHead)) != NULL) &&
@@ -2374,15 +2402,8 @@ sctp_perform_pending_reset(struct sctp_tcb *stcb, struct sctp_association *asoc,
 		if (TAILQ_EMPTY(&asoc->resetHead)) {
 			/* All can be removed */
 			TAILQ_FOREACH_SAFE(control, &asoc->pending_reply_queue, next, ncontrol) {
-				TAILQ_REMOVE(&asoc->pending_reply_queue, control, next);
-				strm = &asoc->strmin[control->sinfo_stream];
-				sctp_queue_data_to_stream(stcb, asoc, control, abort_flag, &need_reasm_check);
-				if (*abort_flag) {
+				if (sctp_release_pending_control(stcb, asoc, control, abort_flag) == 0) {
 					return (0);
-				}
-				if (need_reasm_check) {
-					(void)sctp_deliver_reasm_check(stcb, asoc, strm, SCTP_READ_LOCK_NOT_HELD);
-					need_reasm_check = 0;
 				}
 			}
 		} else {
@@ -2395,15 +2416,8 @@ sctp_perform_pending_reset(struct sctp_tcb *stcb, struct sctp_association *asoc,
 				 * process it which is the NOT of
 				 * control->sinfo_tsn > liste->tsn
 				 */
-				TAILQ_REMOVE(&asoc->pending_reply_queue, control, next);
-				strm = &asoc->strmin[control->sinfo_stream];
-				sctp_queue_data_to_stream(stcb, asoc, control, abort_flag, &need_reasm_check);
-				if (*abort_flag) {
+				if (sctp_release_pending_control(stcb, asoc, control, abort_flag) == 0) {
 					return (0);
-				}
-				if (need_reasm_check) {
-					(void)sctp_deliver_reasm_check(stcb, asoc, strm, SCTP_READ_LOCK_NOT_HELD);
-					need_reasm_check = 0;
 				}
 			}
 		}
@@ -5693,6 +5707,18 @@ sctp_handle_forward_tsn(struct sctp_tcb *stcb,
 					asoc->highest_tsn_inside_nr_map = asoc->mapping_array_base_tsn + i;
 				}
 			}
+		}
+	}
+	/*
+	 * Messages parked behind a deferred stream reset have to reach their
+	 * streams before the skipped ones move the delivery point past them.
+	 */
+	TAILQ_FOREACH_SAFE(control, &asoc->pending_reply_queue, next, ncontrol) {
+		if (SCTP_TSN_GT(control->sinfo_tsn, new_cum_tsn)) {
+			break;
+		}
+		if (sctp_release_pending_control(stcb, asoc, control, abort_flag) == 0) {
+			return;
 		}
 	}
 	/*************************************************************/
